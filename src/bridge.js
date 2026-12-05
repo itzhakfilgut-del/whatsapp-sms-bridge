@@ -46,6 +46,26 @@ export default {async fetch(request,env,ctx){
    if(!n) return json({error:'not found'},404);
    return json({id,senderName:n.sender_name||'',text:n.text,createdAt:n.created_at});
   }
+  if(path==='/device/notices' && request.method==='GET'){
+   // History of every "message sent" notification, newest first, for the app's history screen.
+   // Keyset pagination: pass the previous page's nextBefore/nextBeforeId back as before/beforeId.
+   if(device.revoked||!device.approved) return json({error:'device not approved'},403);
+   const q=new URL(request.url).searchParams;
+   const limit=Math.min(Math.max(parseInt(q.get('limit')||'30',10)||30,1),50);
+   const before=q.has('before')?Number(q.get('before')):Number.MAX_SAFE_INTEGER;
+   const beforeId=q.get('beforeId')||'\uffff';
+   if(!Number.isFinite(before)||!/^[A-Za-z0-9_\uffff-]{1,128}$/.test(beforeId)) return json({error:'invalid cursor'},400);
+   const rows=(await env.DB.prepare('SELECT message_id,sender_name,text,created_at FROM message_notices WHERE notified_at IS NOT NULL AND (created_at<? OR (created_at=? AND message_id<?)) ORDER BY created_at DESC, message_id DESC LIMIT ?')
+     .bind(before,before,beforeId,limit+1).all()).results||[];
+   const page=rows.slice(0,limit);
+   const last=page[page.length-1];
+   return json({
+    notices:page.map(r=>({id:r.message_id,senderName:r.sender_name||'',text:r.text,createdAt:r.created_at})),
+    hasMore:rows.length>limit,
+    nextBefore:rows.length>limit?last.created_at:null,
+    nextBeforeId:rows.length>limit?last.message_id:null
+   });
+  }
   if(path==='/device/heartbeat' && request.method==='POST'){
    if(device.revoked) return json({error:'device revoked'},403);
    let d=await body(request);let fcm=String(d?.fcmToken||'').slice(0,4096);let enabled=d?.enabled===true?1:0;
@@ -140,7 +160,7 @@ export async function notifyPhone(env, token) {
 
 // ---- "Message sent" notifications -------------------------------------------------
 const NOTICE_TTL_MS=24*60*60*1000;          // a notice can be opened for 24h after it was queued
-const NOTICE_RETENTION_MS=7*24*60*60*1000;  // rows are purged after 7 days (see purgeOldNotices)
+const NOTICE_RETENTION_MS=90*24*60*60*1000; // history is kept 90 days, then purged (see purgeOldNotices)
 const NOTICE_MAX_DEVICES=40;                // keeps one fan-out within Worker subrequest limits
 const NOTICE_DEVICE_MAX_AGE_MS=90*24*60*60*1000; // skip devices unseen for 90 days (dead FCM tokens)
 
