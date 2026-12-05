@@ -1,4 +1,4 @@
-import bridgeWorker, { notifyPhone } from "./bridge.js";
+import bridgeWorker, { notifyPhone, purgeOldNotices } from "./bridge.js";
 import { verifyWhatsAppReply, auditMembership } from "./device-auth.js";
 
 
@@ -12,9 +12,10 @@ export default {
     if (env.ENABLE_PHONE_SMS !== "true" || !env.SMS_DB) return;
     ctx.waitUntil(processPhoneFallbacks(env));
     ctx.waitUntil(auditMembership(env).catch(e => console.error("DEVICE MEMBERSHIP AUDIT FAILED", String(e))));
+    ctx.waitUntil(purgeOldNotices(env).catch(e => console.error("NOTICE PURGE FAILED", String(e))));
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (
   env.ENABLE_BRIDGE_API === "true" &&
@@ -27,7 +28,7 @@ export default {
   return bridgeWorker.fetch(request, {
     ...env,
     DB: env.SMS_DB
-  });
+  }, ctx);
 }
 
 
@@ -546,7 +547,9 @@ async function handleGreenApiWebhook(
         env,
         chatId,
         sender,
-        messageId
+        messageId,
+        // "לא ידוע" is only a log placeholder, not a real name to show in notifications.
+        senderName === "לא ידוע" ? "" : senderName
       );
 
 
@@ -644,7 +647,8 @@ async function sendSms4Free(
   env,
   chatId,
   whatsappAuthor,
-  messageId
+  messageId,
+  authorName = ""
 ) {
 
 
@@ -721,6 +725,17 @@ async function sendSms4Free(
         return { status: 1, message: "No recipients", totalRecipients: 0,
           senderCount: 0, batchCount: 0, senders: [], route: "PHONE" };
       }
+      // Record who sent this message so every approved device can later show a
+      // "message sent" notification. Kept separate from the job batch on purpose: if the
+      // message_notices migration has not been applied yet, SMS delivery must still work.
+      try {
+        await env.SMS_DB.prepare(
+          "INSERT OR IGNORE INTO message_notices(message_id,sender,sender_name,text,created_at) VALUES(?,?,?,?,?)"
+        ).bind(messageId, whatsappSender, String(authorName || "").slice(0, 80), message, Date.now()).run();
+      } catch (error) {
+        console.error("NOTICE RECORD FAILED (notifications skipped for this message):", String(error));
+      }
+
       // D1.batch is transactional. Each new phone job gets a matching fallback record.
       // Existing jobs (from before this migration) are intentionally NOT backfilled.
       const statements = [];

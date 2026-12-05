@@ -7,7 +7,7 @@ function bearer(request){const v=request.headers.get('Authorization')||'';return
 async function authorized(request,env){let t=bearer(request);if(!t) return null;let h=await hash(t);return await env.DB.prepare('SELECT id,sender,enabled,approved,revoked,fcm_token FROM devices WHERE token_hash=?').bind(h).first()}
 const isAdmin=(request,env)=>env.ADMIN_TOKEN && bearer(request)===env.ADMIN_TOKEN;
 async function body(request){try{return await request.json()}catch{return null}}
-export default {async fetch(request,env){
+export default {async fetch(request,env,ctx){
  const path=new URL(request.url).pathname;
  if(path==='/health')return json({ok:true,service:'sms-bridge'});
  if(!env.DB)return json({error:'missing DB'},503);
@@ -36,6 +36,16 @@ export default {async fetch(request,env){
    return json({status:device.revoked?'revoked':device.approved?'approved':'pending',approved:device.approved===1,enabled:device.enabled===1});
   }
   if(path==='/device/revoke' && request.method==='POST') return revokeDevice(request,env,device);
+  if(path==='/device/notice' && request.method==='GET'){
+   // "Message sent" notification content. Any approved, non-revoked device in the group may read it.
+   if(device.revoked||!device.approved) return json({error:'device not approved'},403);
+   const id=new URL(request.url).searchParams.get('id')||'';
+   if(!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return json({error:'invalid id'},400);
+   const n=await env.DB.prepare('SELECT sender_name,text,created_at FROM message_notices WHERE message_id=? AND notified_at IS NOT NULL AND created_at>=?')
+     .bind(id,Date.now()-NOTICE_TTL_MS).first();
+   if(!n) return json({error:'not found'},404);
+   return json({id,senderName:n.sender_name||'',text:n.text,createdAt:n.created_at});
+  }
   if(path==='/device/heartbeat' && request.method==='POST'){
    if(device.revoked) return json({error:'device revoked'},403);
    let d=await body(request);let fcm=String(d?.fcmToken||'').slice(0,4096);let enabled=d?.enabled===true?1:0;
@@ -93,7 +103,13 @@ export default {async fetch(request,env){
    await env.DB.prepare('INSERT INTO job_parts(job_id,part,status) VALUES(?,?,?) ON CONFLICT(job_id,part) DO UPDATE SET status=excluded.status').bind(d.id,part,status).run();
    let result=await env.DB.prepare('SELECT COUNT(*) AS count, SUM(CASE WHEN status=? THEN 1 ELSE 0 END) AS errors FROM job_parts WHERE job_id=?').bind('FAILED_UNCERTAIN',d.id).first();
    let finalStatus=result.errors>0?'FAILED_UNCERTAIN':result.count===total?'MODEM_ACCEPTED':'DISPATCHED';
-   await env.DB.prepare('UPDATE jobs SET status=?,completed_at=? WHERE id=? AND device_id=?').bind(finalStatus,finalStatus==='DISPATCHED'?null:Date.now(),d.id,device.id).run();return json({ok:true,status:finalStatus});
+   await env.DB.prepare('UPDATE jobs SET status=?,completed_at=? WHERE id=? AND device_id=?').bind(finalStatus,finalStatus==='DISPATCHED'?null:Date.now(),d.id,device.id).run();
+   if(finalStatus==='MODEM_ACCEPTED'){
+    // Never let a notification problem affect the phone's report; run after the response when possible.
+    const task=notifySentOnce(env,d.id).catch(e=>console.error('SENT NOTICE FAILED',String(e)));
+    if(ctx&&ctx.waitUntil)ctx.waitUntil(task);else await task;
+   }
+   return json({ok:true,status:finalStatus});
   }
   return json({error:'not found'},404);
  }catch(error){console.error('BRIDGE ERROR',String(error));return json({error:'internal'},500)}
@@ -120,4 +136,50 @@ async function push(env,token){
 
 export async function notifyPhone(env, token) {
   if (token) await push(env, token);
+}
+
+// ---- "Message sent" notifications -------------------------------------------------
+const NOTICE_TTL_MS=24*60*60*1000;          // a notice can be opened for 24h after it was queued
+const NOTICE_RETENTION_MS=7*24*60*60*1000;  // rows are purged after 7 days (see purgeOldNotices)
+const NOTICE_MAX_DEVICES=40;                // keeps one fan-out within Worker subrequest limits
+const NOTICE_DEVICE_MAX_AGE_MS=90*24*60*60*1000; // skip devices unseen for 90 days (dead FCM tokens)
+
+async function pushMany(env,tokens,data){
+ if(!tokens.length)return 0;
+ if(!env.GOOGLE_SERVICE_ACCOUNT_JSON)throw Error('missing firebase service account');
+ const sa=JSON.parse(env.GOOGLE_SERVICE_ACCOUNT_JSON);
+ const access=await getGoogleToken(sa); // one OAuth exchange for the whole fan-out
+ const url=`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.project_id)}/messages:send`;
+ const results=await Promise.allSettled(tokens.map(async token=>{
+  const r=await fetch(url,{method:'POST',headers:{Authorization:'Bearer '+access,'Content-Type':'application/json'},
+   body:JSON.stringify({message:{token,data,android:{priority:'HIGH'}}})});
+  if(!r.ok)throw Error('FCM HTTP '+r.status);
+ }));
+ const failed=results.filter(r=>r.status==='rejected').length;
+ if(failed)console.error('SENT NOTICE PUSH PARTIAL FAILURE',JSON.stringify({failed,total:tokens.length}));
+ return tokens.length-failed;
+}
+
+// Called when a phone job is confirmed by the modem. The first confirmation for a WhatsApp message
+// atomically claims the notice (UPDATE ... WHERE notified_at IS NULL), so one WhatsApp message produces
+// exactly one push per device, no matter how many recipients it fans out to. The push carries only the
+// notice id; the content is fetched by the device over the authenticated /device/notice endpoint.
+async function notifySentOnce(env,jobId){
+ const link=await env.DB.prepare('SELECT message_id FROM phone_fallbacks WHERE job_id=?').bind(jobId).first();
+ if(!link||!link.message_id)return;
+ const claim=await env.DB.prepare('UPDATE message_notices SET notified_at=? WHERE message_id=? AND notified_at IS NULL').bind(Date.now(),link.message_id).run();
+ if(claim.meta.changes!==1)return; // already notified, or no notice row (message queued before this feature)
+ const rows=(await env.DB.prepare("SELECT fcm_token FROM devices WHERE approved=1 AND revoked=0 AND fcm_token IS NOT NULL AND fcm_token!='' AND last_seen_at>=? ORDER BY last_seen_at DESC LIMIT ?")
+  .bind(Date.now()-NOTICE_DEVICE_MAX_AGE_MS,NOTICE_MAX_DEVICES).all()).results||[];
+ const sent=await pushMany(env,rows.map(r=>r.fcm_token),{type:'sms_sent',noticeId:String(link.message_id)});
+ console.log('SENT NOTICE',JSON.stringify({devices:rows.length,pushed:sent}));
+}
+
+export async function purgeOldNotices(env){
+ if(new Date().getUTCMinutes()!==0)return; // the cron runs every minute; purge once an hour
+ try{
+  await env.SMS_DB.prepare('DELETE FROM message_notices WHERE created_at<?').bind(Date.now()-NOTICE_RETENTION_MS).run();
+ }catch(e){
+  if(!/no such table/i.test(String(e)))throw e; // migration not applied yet: nothing to purge
+ }
 }
